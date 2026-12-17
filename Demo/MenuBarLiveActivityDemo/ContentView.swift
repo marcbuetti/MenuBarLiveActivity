@@ -17,7 +17,8 @@ struct ContentView: View {
     @State private var name: String = "Updating Software"
     @State private var isIndeterminate: Bool = false
     @State private var tintColor: Color = Color(nsColor: .systemBlue)
-    @State private var useGlass: Bool = false
+    @State private var useNative: Bool = false
+    @State private var useCompactSize: Bool = false
     @State private var indicator: Indicator = .progressRing
     @State private var symbolColor: Color = .white
     @State private var rendering: Rendering = .monochrome
@@ -116,10 +117,22 @@ struct ContentView: View {
                     activity.setIndeterminate(value)
                 }
 
-            Toggle("Liquid Glass Background", isOn: $useGlass)
-                .onChange(of: useGlass) { _, value in
-                    activity.setGlassBackground(value)
+            Toggle("Native Live Activity Size (compact)", isOn: $useCompactSize)
+                .onChange(of: useCompactSize) { _, value in
+                    activity.setSize(value ? .compact : .regular)
                 }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Use Native Live Activity", isOn: $useNative)
+                    .onChange(of: useNative) { _, value in
+                        activity.setPresentation(value ? .nativeWhenAvailable : .extended)
+                    }
+                Text(MenuBarLiveActivity.isNativeLiveActivityAvailable
+                     ? "Native when visible, otherwise the Extended Live Activity."
+                     : "Not available here (macOS 27.3+ required) – the Extended Live Activity is used.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
 
             VStack(alignment: .leading, spacing: 4) {
                 Picker("Indicator (SF Symbol)", selection: $indicator) {

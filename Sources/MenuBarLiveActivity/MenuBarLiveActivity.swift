@@ -5,6 +5,8 @@
 
 import AppKit
 import Symbols
+import MenuBarLiveActivityShared
+import os
 
 /// A pill-shaped "live activity" view rendered inside an `NSStatusItem`.
 ///
@@ -17,6 +19,12 @@ import Symbols
 /// Apple-style scale + opacity transition at full width — the pill never
 /// grows into place. The progress ring can be swapped for an SF Symbol
 /// (for example a checkmark or a warning sign) with an animated transition.
+///
+/// This pill is the *Extended Live Activity*. On macOS 27.3 and newer the
+/// activity can instead be presented as a native Live Activity, see
+/// ``Presentation`` and ``setPresentation(_:)``. The same API drives both,
+/// and the Extended Live Activity is used whenever the native one is not
+/// available.
 ///
 /// All public API is main-actor isolated and must be called on the main thread.
 @MainActor
@@ -32,7 +40,12 @@ public final class MenuBarLiveActivity {
         public let tintColor: NSColor
         /// Colour used for the title text and the progress ring.
         public let textColor: NSColor
-        /// Font of the title label.
+        /// Pill size, see ``MenuBarLiveActivity/Size``. Can be changed later
+        /// with ``MenuBarLiveActivity/setSize(_:)``.
+        public let size: Size
+        /// Font of the title label. When no font is passed to the
+        /// initializer this is the default font of ``size``, and it follows
+        /// later size changes.
         public let font: NSFont
         /// Duration of the animation when the determinate progress value changes.
         public let progressAnimationDuration: TimeInterval
@@ -53,17 +66,23 @@ public final class MenuBarLiveActivity {
         /// a symbol (or back) via ``MenuBarLiveActivity/setSymbol(_:rendering:)``.
         public let symbolAnimationDuration: TimeInterval
         /// Point size used to render symbols shown in place of the ring.
-        /// The default yields a 20 pt glyph, matching the ring's diameter.
+        /// When not passed to the initializer this follows ``size`` so the
+        /// glyph matches the ring's diameter.
         public let symbolPointSize: CGFloat
         /// Font weight used to render symbols shown in place of the ring.
         public let symbolWeight: NSFont.Weight
+        // Whether font / symbol size were chosen by the caller rather than
+        // derived from the size.
+        let hasCustomFont: Bool
+        let hasCustomSymbolPointSize: Bool
 
         /// Creates a style. Every parameter has a default; override only what
         /// you want to change.
         public init(
             tintColor: NSColor = .systemBlue,
             textColor: NSColor = .white,
-            font: NSFont = .systemFont(ofSize: 13, weight: .semibold),
+            size: Size = .regular,
+            font: NSFont? = nil,
             progressAnimationDuration: TimeInterval = 0.3,
             widthAnimationDuration: TimeInterval = 0.25,
             tintAnimationDuration: TimeInterval = 0.3,
@@ -71,12 +90,15 @@ public final class MenuBarLiveActivity {
             indeterminateRotationDuration: TimeInterval = 1.0,
             indeterminateArcLength: CGFloat = 0.25,
             symbolAnimationDuration: TimeInterval = 0.45,
-            symbolPointSize: CGFloat = 16,
+            symbolPointSize: CGFloat? = nil,
             symbolWeight: NSFont.Weight = .semibold
         ) {
             self.tintColor = tintColor
             self.textColor = textColor
-            self.font = font
+            self.size = size
+            self.font = font ?? size.metrics.font
+            self.hasCustomFont = font != nil
+            self.hasCustomSymbolPointSize = symbolPointSize != nil
             self.progressAnimationDuration = progressAnimationDuration
             self.widthAnimationDuration = widthAnimationDuration
             self.tintAnimationDuration = tintAnimationDuration
@@ -84,7 +106,7 @@ public final class MenuBarLiveActivity {
             self.indeterminateRotationDuration = indeterminateRotationDuration
             self.indeterminateArcLength = indeterminateArcLength
             self.symbolAnimationDuration = symbolAnimationDuration
-            self.symbolPointSize = symbolPointSize
+            self.symbolPointSize = symbolPointSize ?? size.metrics.symbolPointSize
             self.symbolWeight = symbolWeight
         }
     }
@@ -106,8 +128,88 @@ public final class MenuBarLiveActivity {
         case multicolor
     }
 
+    /// Size of the status item pill.
+    public enum Size: Equatable, Sendable {
+        /// The original, larger pill: 20 pt ring and 13 pt semibold title.
+        case regular
+        /// Matches the metrics of a native macOS Live Activity in the menu
+        /// bar: 16 pt ring, 10 pt title and tighter spacing.
+        case compact
+
+        struct Metrics {
+            let height: CGFloat
+            let leftPadding: CGFloat
+            let rightPadding: CGFloat
+            let spacing: CGFloat
+            let indicatorDiameter: CGFloat
+            let indicatorLineWidth: CGFloat
+            let font: NSFont
+            let symbolPointSize: CGFloat
+        }
+
+        var metrics: Metrics {
+            switch self {
+            case .regular:
+                Metrics(height: 24, leftPadding: 6, rightPadding: 12, spacing: 8,
+                        indicatorDiameter: 20, indicatorLineWidth: 3.5,
+                        font: .systemFont(ofSize: 13, weight: .semibold), symbolPointSize: 16)
+            case .compact:
+                // Measured from native Live Activities on macOS 27.3. The
+                // label's own ~2 pt inset is part of the spacing / padding.
+                Metrics(height: 24, leftPadding: 6, rightPadding: 4, spacing: 1,
+                        indicatorDiameter: 16, indicatorLineWidth: 3,
+                        font: .systemFont(ofSize: 10, weight: .regular), symbolPointSize: 13)
+            }
+        }
+    }
+
+    /// Where the activity is shown while it is visible.
+    public enum Presentation: Equatable, Sendable {
+        /// The Extended Live Activity: the pill in the app's own status
+        /// item, replacing its icon, with the status item's menu, tint
+        /// colours, sizes and an animated spinner. This is the default and
+        /// works on every supported macOS version.
+        case extended
+        /// A native Live Activity (macOS 27.3+) when the system allows it,
+        /// otherwise the Extended Live Activity. Like the pill, the native activity
+        /// replaces the status item: the item is hidden while the native
+        /// activity is shown and comes back when it ends.
+        ///
+        /// Requires `NSSupportsLiveActivities` in the app's Info.plist and a
+        /// widget extension that includes `MenuBarLiveActivityWidget` from
+        /// the `MenuBarLiveActivityWidget` library.
+        case nativeWhenAvailable
+    }
+
+    /// Whether native Live Activities can be used right now: macOS 27.3+,
+    /// `NSSupportsLiveActivities` in the app's Info.plist and Live Activities
+    /// enabled by the user. A missing widget extension is only detected when
+    /// the activity is started; the Extended Live Activity is used then.
+    public static var isNativeLiveActivityAvailable: Bool {
+        guard #available(macOS 27.3, *) else { return false }
+        return NativeLiveActivityController.isAvailable
+    }
+
+    /// `true` while the activity is shown as a native Live Activity rather
+    /// than as the Extended Live Activity.
+    public var isUsingNativeLiveActivity: Bool {
+        guard #available(macOS 27.3, *) else { return false }
+        return nativeController?.isRunning ?? false
+    }
+
     private let statusItem: NSStatusItem
     private let style: Style
+    private var presentation: Presentation
+    // Typed as `AnyObject` because stored properties can't be limited to
+    // macOS 27.3; see `nativeController`.
+    private var nativeControllerStorage: AnyObject?
+    // Whether the status item is currently hidden because the native
+    // activity replaces it.
+    private var statusItemHiddenForNative = false
+    // AppKit persists `NSStatusItem.isVisible`. This flag survives a crash
+    // while the item is hidden so the next launch can show it again.
+    private static let statusItemHiddenDefaultsKey = "MenuBarLiveActivity.statusItemHiddenForNative"
+    private static let logger = Logger(subsystem: "MenuBarLiveActivity", category: "native")
 
     private var pillContainer: NSView?
     private var progressLayer: CAShapeLayer?
@@ -124,9 +226,6 @@ public final class MenuBarLiveActivity {
     // Puts the icon back only after the system finished closing the gap.
     private var iconRestoreTask: Task<Void, Never>?
     private var iconRestorePending = false
-    // Optional Liquid Glass background (macOS 26+).
-    private var glassView: NSView?
-    private var useGlassBackground = false
     // Invalidates stale hide-animation completions after a re-show.
     private var hideGeneration: UInt64 = 0
 
@@ -150,12 +249,23 @@ public final class MenuBarLiveActivity {
     private var symbolName: String?
     private var symbolRendering: SymbolRendering = .monochrome()
 
-    private let pillHeight: CGFloat = 24
-    private let leftPadding: CGFloat = 6
-    private let rightPadding: CGFloat = 12
-    private let spacing: CGFloat = 8
-    private let indicatorDiameter: CGFloat = 20
-    private let indicatorLineWidth: CGFloat = 3.5
+    // Current pill size; starts as `style.size`, changed by `setSize(_:)`.
+    private var size: Size
+    // Set while the pill is rebuilt for a new size, so the button's
+    // original icon / settings saved earlier are kept.
+    private var isRebuildingPill = false
+
+    private var metrics: Size.Metrics { size.metrics }
+    private var pillHeight: CGFloat { metrics.height }
+    private var leftPadding: CGFloat { metrics.leftPadding }
+    private var rightPadding: CGFloat { metrics.rightPadding }
+    private var spacing: CGFloat { metrics.spacing }
+    private var indicatorDiameter: CGFloat { metrics.indicatorDiameter }
+    private var indicatorLineWidth: CGFloat { metrics.indicatorLineWidth }
+    private var titleFont: NSFont { style.hasCustomFont ? style.font : metrics.font }
+    private var symbolPointSize: CGFloat {
+        style.hasCustomSymbolPointSize ? style.symbolPointSize : metrics.symbolPointSize
+    }
 
     private var savedImage: NSImage?
     private var savedTitle: String = ""
@@ -193,16 +303,20 @@ public final class MenuBarLiveActivity {
     ///   - name: Initial title shown next to the progress ring.
     ///   - style: Visual / timing configuration. Defaults to system blue at the
     ///     system menu-bar font size.
+    ///   - presentation: Where the activity is shown, see ``Presentation``.
     public init(
         statusItem: NSStatusItem,
         icon: NSImage? = nil,
         menu: NSMenu? = nil,
         name: String = "Updating Software",
-        style: Style = Style()
+        style: Style = Style(),
+        presentation: Presentation = .extended
     ) {
         self.statusItem = statusItem
         self.name = name
         self.style = style
+        self.size = style.size
+        self.presentation = presentation
         self.currentTintColor = style.tintColor
         self.widthLinkProxy.callback = { [weak self] in
             self?.tickWidthAnimation()
@@ -212,6 +326,12 @@ public final class MenuBarLiveActivity {
         }
         if let menu {
             statusItem.menu = menu
+        }
+        // Undo a hide left behind by a previous run that ended while the
+        // native activity was showing.
+        if UserDefaults.standard.bool(forKey: Self.statusItemHiddenDefaultsKey) {
+            statusItem.isVisible = true
+            UserDefaults.standard.removeObject(forKey: Self.statusItemHiddenDefaultsKey)
         }
     }
 
@@ -228,14 +348,16 @@ public final class MenuBarLiveActivity {
     ///   - menu: Optional menu attached to the status item.
     ///   - name: Initial title shown next to the progress ring.
     ///   - style: Visual / timing configuration.
+    ///   - presentation: Where the activity is shown, see ``Presentation``.
     public convenience init(
         icon: NSImage,
         menu: NSMenu? = nil,
         name: String = "Updating Software",
-        style: Style = Style()
+        style: Style = Style(),
+        presentation: Presentation = .extended
     ) {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        self.init(statusItem: item, icon: icon, menu: menu, name: name, style: style)
+        self.init(statusItem: item, icon: icon, menu: menu, name: name, style: style, presentation: presentation)
     }
 
     /// Shows or hides the pill.
@@ -249,9 +371,31 @@ public final class MenuBarLiveActivity {
         guard isVisible != visible else { return }
         isVisible = visible
         if visible {
+            if startNativeIfPossible() { return }
             showPillView()
         } else {
+            if endNativeIfRunning() { return }
             hidePillView()
+        }
+    }
+
+    /// Changes where the activity is shown, see ``Presentation``.
+    ///
+    /// When the activity is visible it moves over immediately: the pill
+    /// animates out of the status item as the native activity appears, or
+    /// the other way round. If the native activity can't be started the
+    /// pill stays.
+    public func setPresentation(_ presentation: Presentation) {
+        guard self.presentation != presentation else { return }
+        self.presentation = presentation
+        guard isVisible else { return }
+        switch presentation {
+        case .nativeWhenAvailable:
+            // The status item is hidden at once, so drop the pill without
+            // animating it out.
+            if startNativeIfPossible() { restoreIcon() }
+        case .extended:
+            if endNativeIfRunning() { showPillView() }
         }
     }
 
@@ -264,6 +408,7 @@ public final class MenuBarLiveActivity {
     public func setProgress(_ value: Double) {
         let clamped = CGFloat(max(0.0, min(1.0, value)))
         progressValue = clamped
+        if updateNativeIfRunning() { return }
         guard isVisible, !isIndeterminate else { return }
         if progressLayer == nil { showPillView() }
         animateStrokeEnd(to: clamped)
@@ -276,6 +421,7 @@ public final class MenuBarLiveActivity {
     /// animates smoothly to fit the new text — there is no rebuild and no jump.
     public func setName(_ name: String) {
         self.name = name
+        if updateNativeIfRunning() { return }
         guard
             isVisible,
             let label = titleLabel,
@@ -303,11 +449,7 @@ public final class MenuBarLiveActivity {
     /// with `NSColor(_:)`.
     public func setTintColor(_ color: NSColor) {
         currentTintColor = color
-        // The glass background carries the tint itself.
-        if let glassView, #available(macOS 26.0, *) {
-            (glassView as? NSGlassEffectView)?.tintColor = color
-            return
-        }
+        if updateNativeIfRunning() { return }
         guard
             isVisible,
             let layer = pillContainer?.layer
@@ -335,6 +477,7 @@ public final class MenuBarLiveActivity {
     public func setIndeterminate(_ indeterminate: Bool) {
         guard isIndeterminate != indeterminate else { return }
         isIndeterminate = indeterminate
+        if updateNativeIfRunning() { return }
         guard isVisible, let layer = progressLayer else { return }
         if indeterminate {
             startSpin(on: layer)
@@ -396,6 +539,7 @@ public final class MenuBarLiveActivity {
         symbolImage = image
         symbolName = name
         symbolRendering = rendering
+        if updateNativeIfRunning() { return }
         guard isVisible, let symbolView, pillContainer != nil else { return }
 
         guard let image else {
@@ -431,47 +575,131 @@ public final class MenuBarLiveActivity {
         updateAccessibility()
     }
 
-    /// Switches the pill background between the flat tint fill and a
-    /// Liquid Glass capsule (macOS 26+). Takes effect immediately when the
-    /// pill is visible; on systems without Liquid Glass it falls back to
-    /// the flat fill.
-    public func setGlassBackground(_ enabled: Bool) {
-        useGlassBackground = enabled
-        guard let container = pillContainer else { return }
-        if enabled, #available(macOS 26.0, *) {
-            guard glassView == nil else { return }
-            let glass = makeGlassView(frame: container.bounds)
-            if let first = container.subviews.first {
-                container.addSubview(glass, positioned: .below, relativeTo: first)
-            } else {
-                container.addSubview(glass)
-            }
-            container.layer?.backgroundColor = NSColor.clear.cgColor
-            glassView = glass
-        } else {
-            glassView?.removeFromSuperview()
-            glassView = nil
-            container.layer?.backgroundColor = currentTintColor.cgColor
+    /// Changes the pill size, see ``Size``.
+    ///
+    /// A visible pill is rebuilt in place at the new size; the status item
+    /// animates to the new width. Has no effect on a native Live Activity.
+    public func setSize(_ size: Size) {
+        guard self.size != size else { return }
+        self.size = size
+        guard isVisible, pillContainer != nil, let button = statusItem.button else { return }
+        widthDisplayLink?.invalidate()
+        widthDisplayLink = nil
+        revealTask?.cancel()
+        revealTask = nil
+        hideTask?.cancel()
+        hideTask = nil
+        button.subviews.forEach { $0.removeFromSuperview() }
+        pillContainer = nil
+        progressLayer = nil
+        trackLayer = nil
+        ringLayer = nil
+        symbolView = nil
+        titleLabel = nil
+        widthConstraint = nil
+        isRebuildingPill = true
+        showPillView()
+        isRebuildingPill = false
+    }
+
+    /// Formerly switched the pill to a Liquid Glass background. Glass
+    /// doesn't render properly inside the menu bar, so the option was
+    /// removed; the pill always uses the flat tint fill.
+    @available(*, deprecated, message: "Liquid Glass is no longer supported in the menu bar; the pill always uses the tint colour.")
+    public func setGlassBackground(_ enabled: Bool) {}
+
+    // MARK: - Native Live Activity
+
+    @available(macOS 27.3, *)
+    private var nativeController: NativeLiveActivityController? {
+        nativeControllerStorage as? NativeLiveActivityController
+    }
+
+    // Starts the native activity if the presentation asks for it and the
+    // system allows it. Returns `false` when the pill should be used.
+    private func startNativeIfPossible() -> Bool {
+        guard presentation == .nativeWhenAvailable, #available(macOS 27.3, *) else { return false }
+        guard NativeLiveActivityController.isAvailable else { return false }
+        let controller = nativeController ?? NativeLiveActivityController(
+            identifier: Bundle.main.bundleIdentifier ?? "MenuBarLiveActivity"
+        )
+        nativeControllerStorage = controller
+        controller.onEndedExternally = { [weak self] in
+            // Dismissed by the user or the system: treat it as hidden.
+            self?.isVisible = false
+            self?.setStatusItemHiddenForNative(false)
         }
+        do {
+            try controller.start(with: nativeState())
+            setStatusItemHiddenForNative(true)
+            return true
+        } catch {
+            Self.logger.error("Native Live Activity unavailable, using the Extended Live Activity: \(String(describing: error), privacy: .public)")
+            return false
+        }
+    }
+
+    // Ends the native activity. Returns `true` if one was running.
+    private func endNativeIfRunning() -> Bool {
+        guard #available(macOS 27.3, *), let controller = nativeController, controller.isRunning else { return false }
+        controller.end()
+        setStatusItemHiddenForNative(false)
+        return true
+    }
+
+    // Hides the status item while the native activity replaces it.
+    private func setStatusItemHiddenForNative(_ hidden: Bool) {
+        guard statusItemHiddenForNative != hidden else { return }
+        statusItemHiddenForNative = hidden
+        statusItem.isVisible = !hidden
+        if hidden {
+            UserDefaults.standard.set(true, forKey: Self.statusItemHiddenDefaultsKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.statusItemHiddenDefaultsKey)
+        }
+    }
+
+    // Forwards the current state to the native activity. Returns `true` if
+    // one is running, in which case the pill must not be touched.
+    private func updateNativeIfRunning() -> Bool {
+        guard #available(macOS 27.3, *), let controller = nativeController, controller.isRunning else { return false }
+        controller.update(nativeState())
+        return true
+    }
+
+    private func nativeState() -> MenuBarLiveActivityAttributes.ContentState {
+        let symbolStyle: MenuBarLiveActivityAttributes.SymbolStyle
+        switch symbolRendering {
+        case .monochrome(let color): symbolStyle = .monochrome(color.map(Self.rgba))
+        case .hierarchical(let color): symbolStyle = .hierarchical(Self.rgba(color))
+        case .multicolor: symbolStyle = .multicolor
+        }
+        // Only SF Symbols set by name can be shown by the widget extension;
+        // other images fall back to the progress ring there.
+        let hasNamedSymbol = symbolImage != nil && symbolName != nil
+        return MenuBarLiveActivityAttributes.ContentState(
+            name: name,
+            progress: Double(progressValue),
+            isIndeterminate: isIndeterminate,
+            symbolName: hasNamedSymbol ? symbolName : nil,
+            symbolAccessibilityDescription: hasNamedSymbol ? symbolImage?.accessibilityDescription : nil,
+            symbolStyle: symbolStyle,
+            tintColor: Self.rgba(currentTintColor),
+            textColor: Self.rgba(style.textColor)
+        )
+    }
+
+    private static func rgba(_ color: NSColor) -> MenuBarLiveActivityAttributes.RGBA {
+        let srgb = color.usingColorSpace(.sRGB) ?? NSColor.white
+        return MenuBarLiveActivityAttributes.RGBA(
+            red: srgb.redComponent,
+            green: srgb.greenComponent,
+            blue: srgb.blueComponent,
+            alpha: srgb.alphaComponent
+        )
     }
 
     // MARK: - Internal
-
-    // Builds the Liquid Glass capsule used as the pill background. On
-    // macOS 27+ the glass is marked interactive so it responds visually
-    // to clicks like other glass-backed controls — the pill opens the
-    // status item's menu, so it is an interactive surface.
-    @available(macOS 26.0, *)
-    private func makeGlassView(frame: NSRect) -> NSGlassEffectView {
-        let glass = NSGlassEffectView(frame: frame)
-        glass.autoresizingMask = [.width, .height]
-        glass.cornerRadius = pillHeight / 2
-        glass.tintColor = currentTintColor
-        if #available(macOS 27.0, *) {
-            glass.effectIsInteractive = true
-        }
-        return glass
-    }
 
     // Mirrors name and progress into the button's accessibility
     // attributes and tooltip so the activity stays usable with VoiceOver
@@ -496,7 +724,7 @@ public final class MenuBarLiveActivity {
     // bake their colours into the image.
     private func configuredSymbolImage(_ image: NSImage, rendering: SymbolRendering) -> NSImage {
         var configuration = NSImage.SymbolConfiguration(
-            pointSize: style.symbolPointSize,
+            pointSize: symbolPointSize,
             weight: style.symbolWeight
         )
         switch rendering {
@@ -618,7 +846,7 @@ public final class MenuBarLiveActivity {
         // While an icon restore is still pending the saved values below
         // are the authoritative originals — the button itself is empty
         // right now, so re-saving would capture nothing.
-        guard pillContainer == nil, !iconRestorePending, let button = statusItem.button else { return }
+        guard pillContainer == nil, !iconRestorePending, !isRebuildingPill, let button = statusItem.button else { return }
         savedImage = button.image
         savedTitle = button.title
         savedLength = statusItem.length
@@ -654,7 +882,6 @@ public final class MenuBarLiveActivity {
         symbolView = nil
         titleLabel = nil
         widthConstraint = nil
-        glassView = nil
 
         // Mirror of the show sequence — let the system close the gap
         // while the slot is empty, then put the icon back once the
@@ -707,7 +934,7 @@ public final class MenuBarLiveActivity {
         let label = NSTextField(labelWithString: name)
         label.backgroundColor = .clear
         label.textColor = style.textColor
-        label.font = style.font
+        label.font = titleFont
         label.alignment = .left
         label.sizeToFit()
 
@@ -717,14 +944,7 @@ public final class MenuBarLiveActivity {
         container.wantsLayer = true
         container.layer?.cornerRadius = pillHeight / 2
         container.layer?.masksToBounds = true
-        // Liquid Glass background instead of a flat tint fill, if enabled.
-        if useGlassBackground, #available(macOS 26.0, *) {
-            let glass = makeGlassView(frame: container.bounds)
-            container.addSubview(glass)
-            glassView = glass
-        } else {
-            container.layer?.backgroundColor = currentTintColor.cgColor
-        }
+        container.layer?.backgroundColor = currentTintColor.cgColor
 
         let indicatorFrame = NSRect(
             x: leftPadding,
@@ -887,7 +1107,8 @@ public final class MenuBarLiveActivity {
         CATransaction.begin()
         CATransaction.setCompletionBlock { [weak self] in
             MainActor.assumeIsolated {
-                guard let self, self.hideGeneration == generation, !self.isVisible else { return }
+                guard let self, self.hideGeneration == generation,
+                      !self.isVisible || self.isUsingNativeLiveActivity else { return }
                 self.restoreIcon()
             }
         }
